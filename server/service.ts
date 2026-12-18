@@ -101,6 +101,7 @@ import { detectAzureLimit, detectAzureSignOut, detectBedrockAutoModeRefusal, det
 import { canSignInWithBrowser } from "./machine";
 import { readMainProxy } from "./main-proxy";
 import { equivalentMode, withinMode } from "./modes";
+import { providerFailure } from "./provider-failure";
 import { homesDir, inHomesDir, isOwnHome, reachesCliHome, shownPath } from "./paths";
 import { chooseHomesDir, chooseImportedHome, chooseImportedPiHome, homesDirFor, PLACED, placeFor, type PlacedFamily } from "./placement";
 import { maskProxy, normalizeProxy } from "./proxy";
@@ -238,6 +239,9 @@ const DEFAULT_PREFERENCES: Preferences = {
   autoRedeem: false,
   useCredits: false,
   forkOtherProvider: false,
+  codexFallbackProvider: "",
+  codexFallbackModel: "",
+  providerFallbacks: [],
   claudeForkDestination: "codex",
   forkOpenCodeModel: "",
   forkOpenCodeThinking: "",
@@ -676,6 +680,7 @@ export class Service {
   /** One failover at a time per exhausted account. */
   private readonly failoverLocks = new Map<string, Mutex>();
   private readonly switchGuard = new SwitchGuard();
+  private readonly providerFallbackInFlight = new Set<string>();
   /** When ZeroSub last told an agent's timeline why it didn't switch, by agent and notice, so it says so once. */
   private readonly guardNoticeAt = new Map<string, number>();
   /** When each account's agents last started or ended a turn, to read busy accounts often. */
@@ -1944,6 +1949,25 @@ export class Service {
     const endedAt = this.noteTurn(event.agent.id);
     this.attach(context.paseo);
     const family = (await this.families.resolve(context.paseo))[event.agent.provider];
+    const fallback = this.prefs.providerFallbacks.find((entry) => entry.from === event.agent.provider);
+    if (fallback) {
+      if (!this.prefs.autoSwitch || !this.prefs.autoContinue || event.outcome.kind === "canceled" || this.providerFallbackInFlight.has(event.agent.id)) return;
+      this.providerFallbackInFlight.add(event.agent.id);
+      try {
+        const turn = await this.turnWithTimeline(context.paseo, event);
+        if (!providerFailure(turn)) return;
+        const result = await this.forkConfiguredProvider(context.paseo, event.agent.id, event.timeline?.length ? event.timeline : undefined,
+          fallback.provider, fallback.model, `the ${event.agent.provider} API reached a limit or became unavailable`, event.agent.provider);
+        await this.appendRow(context.paseo, event.agent.id, {
+          family: family ?? "claude", from: event.agent.provider, at: new Date().toISOString(), reason: "exhausted", resetsAt: null,
+          ...("fork" in result ? {
+            to: result.to, toFamily: result.toFamily, toProvider: result.toProvider, continuedIn: result.fork,
+            continued: result.delivery === "sent", outcome: result.delivery === "sent" ? "continued" : "stayed", delivery: result.delivery, detail: result.detail ?? null,
+          } : { to: event.agent.provider, toFamily: null, toProvider: null, continuedIn: null, continued: false, outcome: "stayed", detail: result.skipped }),
+        });
+      } finally { this.providerFallbackInFlight.delete(event.agent.id); }
+      return;
+    }
     if (!family) return;
     const adapter = this.adapters[family];
     const agentId = event.agent.id;
@@ -2480,15 +2504,18 @@ export class Service {
       if (reason !== "limit") return;
       let detail: string | null = null;
       const otherFamily = OTHER_FAMILY[family];
+      const customFallback = family === "codex" && this.prefs.codexFallbackProvider !== "";
       // Opt-in: every account of this provider is out, so carry on with the other provider, or on
       // the host's OpenCode when a stopped Claude chat was pointed there in the settings.
       const toOpenCode = family === "claude" && this.prefs.claudeForkDestination === "opencode";
-      if (this.prefs.forkOtherProvider && (toOpenCode || otherFamily)) {
-        const result = await (toOpenCode
+      if (customFallback || (this.prefs.forkOtherProvider && (toOpenCode || otherFamily))) {
+        const result = await (customFallback
+          ? this.forkCodexFallback(paseo, agentId, timeline)
+          : toOpenCode
           ? this.forkToOpenCode(paseo, agentId, "auto")
           : this.forkToOtherProvider(paseo, agentId, family, timeline, "auto")
         ).catch((error: unknown) => ({
-          skipped: `Couldn't continue on ${toOpenCode ? OPENCODE_LABEL : FAMILY_LABEL[otherFamily!]}: ${describe(error)}`,
+          skipped: `Couldn't continue on ${customFallback ? this.prefs.codexFallbackProvider : toOpenCode ? OPENCODE_LABEL : FAMILY_LABEL[otherFamily!]}: ${describe(error)}`,
         }));
         if ("fork" in result) {
           this.switchGuard.note(agentId, now);
@@ -3119,6 +3146,64 @@ export class Service {
    * every account of its own provider is out. The new agent gets the conversation so far and a mode
    * no more permissive than the original's; the original stays as it was.
    */
+  private async forkCodexFallback(
+    paseo: PaseoApi,
+    agentId: string,
+    timeline: readonly AgentTimelineItem[] | undefined,
+  ): Promise<ForkOutcome> {
+    return this.forkConfiguredProvider(paseo, agentId, timeline, this.prefs.codexFallbackProvider, this.prefs.codexFallbackModel,
+      "every available Codex subscription account reached its usage limit", "Codex");
+  }
+
+  private async forkConfiguredProvider(
+    paseo: PaseoApi, agentId: string, timeline: readonly AgentTimelineItem[] | undefined,
+    provider: string, model: string, why: string, previous: string,
+  ): Promise<ForkOutcome> {
+    if (!provider || provider === "codex" || !model) return { skipped: "Configure a different fallback provider and an explicit model." };
+    const available = (await paseo.providers.listAvailable()).providers?.some((entry) => entry.provider === provider && entry.available);
+    if (!available) {
+      const next = this.prefs.providerFallbacks.find((entry) => entry.from === provider);
+      return next ? this.forkConfiguredProvider(paseo, agentId, timeline, next.provider, next.model, why, previous)
+        : { skipped: `${provider} isn't available on this host.` };
+    }
+    const catalog = await paseo.providers.listModels(provider);
+    if (!catalog.models?.some((entry) => entry.id === model)) return { skipped: `${provider} no longer offers the configured fallback model ${model}.` };
+    const { agents } = await listAgents(paseo, false);
+    const earlier = agents.find((agent) => agent.continuedFrom === agentId);
+    if (earlier) return {
+      fork: { agentId: earlier.id, title: earlier.title ?? "Continuation" },
+      to: `${provider}/${model}`, toFamily: null, toProvider: earlier.provider,
+      delivery: "found", detail: "An existing continuation was found; no duplicate task was sent.",
+    };
+    const original = (await paseo.agents.ref(agentId).refresh())?.agent;
+    if (!original || original.status === "running" || original.archivedAt) return { skipped: "The source conversation must be stopped before continuing." };
+    if (provider === original.provider) return { skipped: "A fallback must use a different provider." };
+    const [sourceModes, targetModes] = await Promise.all([
+      paseo.providers.listModes(original.provider), paseo.providers.listModes(provider),
+    ]);
+    // ACP omits Paseo's tier metadata. Our Duo launcher explicitly allows reads/edits and asks
+    // before shell commands; its OpenCode build/plan policies therefore have these known tiers.
+    const mappedModes = (targetModes.modes ?? []).map((mode) => provider === "deepseek-duo" && !mode.colorTier
+      ? { ...mode, colorTier: mode.id === "build" ? "moderate" : mode.id === "plan" ? "planning" : undefined }
+      : mode);
+    const modeId = equivalentMode(sourceModes.modes ?? [], original.currentModeId, mappedModes,
+      CODEX_UNATTENDED_MODES.has(original.currentModeId ?? "") ? CLAUDE_AUTO_MODE : undefined);
+    if (!modeId) return { skipped: `${provider} has no mode as careful as the source conversation.` };
+    // A stable request key prevents a lost create response from starting the work twice.
+    const hex = createHash("sha256").update(`zerosub-fallback:${agentId}:${provider}:${model}`).digest("hex");
+    const forkId = `${hex.slice(0, 8)}-${hex.slice(8, 12)}-4${hex.slice(13, 16)}-8${hex.slice(17, 20)}-${hex.slice(20, 32)}`;
+    const fork = await continueInNewAgent({
+      paseo, sourceAgentId: agentId, agentId: forkId, timeline,
+      why,
+      previous, target: { provider, model, label: `${provider}/${model}`, modeId },
+      parentId: await this.continuations.parentFor(paseo, agentId),
+      // This provider keeps its own configured API credentials, outside ZeroSub's accounts.
+      bind: async () => undefined,
+    });
+    return { fork, to: `${provider}/${model}`, toFamily: null, toProvider: provider, delivery: "sent",
+      detail: `Continuing on the explicitly configured API fallback because ${why}.` };
+  }
+
   private async forkToOtherProvider(
     paseo: PaseoApi,
     agentId: string,

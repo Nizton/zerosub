@@ -1203,6 +1203,8 @@ describe("forking to the other provider", () => {
     let sourceEpoch = "epoch-1";
     const modes: Record<string, Array<{ id: string; label: string; colorTier?: string }>> = {
       ...MODES,
+      agentrouter: MODES.claude!,
+      "deepseek-duo": [{ id: "build", label: "build" }, { id: "plan", label: "plan" }],
       claude: options.claudeModes ?? MODES.claude!,
       opencode: options.opencodeModes ?? [
         // Paseo's real OpenCode catalog.
@@ -1211,6 +1213,8 @@ describe("forking to the other provider", () => {
       ],
     };
     const models: Record<string, Array<Record<string, unknown>>> = {
+      agentrouter: [{ id: "deepseek-v4.1-flash", isDefault: true }],
+      "deepseek-duo": [{ id: "duo/deepseek-v4.1-flash", isDefault: true }],
       claude: [{ id: "claude-opus-5-5", isDefault: true }],
       codex: [{ id: "gpt-5.6-sol", isDefault: true }],
       opencode: options.catalog ?? [
@@ -1218,6 +1222,8 @@ describe("forking to the other provider", () => {
       ],
     };
     const available = [{ provider: "claude", available: true }, { provider: "codex", available: true }];
+    available.push({ provider: "agentrouter", available: true });
+    available.push({ provider: "deepseek-duo", available: true });
     if (options.opencodeAvailable !== false) available.push({ provider: "opencode", available: true });
     const paseo = {
       config: { get: async () => ({ config: { providers: {} } }) },
@@ -1340,6 +1346,95 @@ describe("forking to the other provider", () => {
       );
     return { service, store, created, notes, limitTurn, paseo: paseo as never, context, sends, timelines, addTurn, gap, byId, agents, hooks, setSourceEpoch: (epoch: string) => { sourceEpoch = epoch; }, timelineReads };
   }
+
+  describe("explicit Codex API fallback", () => {
+    async function setup(prefs: Record<string, unknown> = {}, others: Array<Record<string, unknown>> = []) {
+      const t = await setUpFork("auto-review", [{ item: { type: "user_message", text: "Fix the build and keep my files" } as AgentTimelineItem }], {}, others, {
+        sourceProvider: "codex", prefs: { forkOtherProvider: false, codexFallbackProvider: "agentrouter", codexFallbackModel: "deepseek-v4.1-flash", ...prefs },
+      });
+      await t.store.update((draft) => {
+        draft.sessions[AGENT] = { accountId: CODEX_MAIN, family: "codex", openedAt: new Date().toISOString() };
+      });
+      const limit = () => t.service.onTurnEnded({ agent: { id: AGENT, provider: "codex" }, turnId: "codex-limit", outcome: { kind: "failed", error: { message: "limit" } }, timeline: [] } as never, t.context);
+      return { ...t, limit };
+    }
+
+    it("continues exhausted Codex on DeepSeek with history, workspace and an equivalent mode", async () => {
+      const t = await setup();
+      await t.limit();
+      expect(t.created).toHaveLength(1);
+      expect(t.created[0]).toMatchObject({ workspaceId: "ws-1", config: { provider: "agentrouter/deepseek-v4.1-flash", modeId: "auto" } });
+      expect(t.created[0]!.prompt).toContain("Fix the build and keep my files");
+      expect(t.created[0]!.idempotencyKey).toBe(t.created[0]!.agentId);
+      expect(t.notes.at(-1)).toMatchObject({ toProvider: "agentrouter", outcome: "continued" });
+    });
+
+    it("uses another Codex subscription before the paid fallback", async () => {
+      const t = await setup();
+      await t.store.update((draft) => { draft.accounts.push({ ...draft.accounts.find((entry) => entry.id === CODEX_MAIN)!, id: "second-codex", label: "second", kind: "managed", home: join(root, "second-codex") }); });
+      await t.limit();
+      expect(t.created).toHaveLength(1);
+      expect(t.created[0]!.config.provider).toMatch(/^codex\//);
+    });
+
+    it.each([
+      { codexFallbackProvider: "" },
+      { codexFallbackProvider: "missing" },
+      { codexFallbackModel: "removed-model" },
+      { codexFallbackModel: "" },
+      { autoSwitch: false },
+    ])("refuses an unavailable or disabled fallback: %j", async (prefs) => {
+      const t = await setup(prefs);
+      await t.limit();
+      expect(t.created).toHaveLength(0);
+    });
+
+    it("points at an existing continuation without sending duplicate work", async () => {
+      const t = await setup({}, [{ id: "already", provider: "agentrouter", status: "idle", archivedAt: null, title: "DeepSeek", labels: { "zerosub.continued-from": AGENT } }]);
+      await t.limit();
+      expect(t.created).toHaveLength(0);
+      expect(t.notes.at(-1)).toMatchObject({ continuedIn: { agentId: "already" }, delivery: "found" });
+    });
+  });
+
+  describe("AgentRouter to duo continuation", () => {
+    async function setup(options: Record<string, unknown> = {}) {
+      const t = await setUpFork("auto", [{ item: { type: "user_message", text: "Keep fixing this project" } as AgentTimelineItem }], {}, [], {
+        sourceProvider: "agentrouter", prefs: { providerFallbacks: [{ from: "agentrouter", provider: "deepseek-duo", model: "duo/deepseek-v4.1-flash" }], ...options },
+      });
+      const end = (message: string, kind = "failed") => t.service.onTurnEnded({ agent: { id: AGENT, provider: "agentrouter" }, turnId: "router-failure", outcome: { kind, error: { message } }, timeline: [] } as never, t.context);
+      return { ...t, end };
+    }
+    it.each(["API Error: 402 insufficient balance", "API Error: 503 Service Unavailable", "fetch failed", "API Error: 429 rate limit exceeded"])("continues after %s, preserving history and workspace", async (message) => {
+      const t = await setup();
+      await t.end(message);
+      expect(t.created).toHaveLength(1);
+      expect(t.created[0]).toMatchObject({ workspaceId: "ws-1", config: { provider: "deepseek-duo/duo/deepseek-v4.1-flash", modeId: "build" } });
+      expect(t.created[0]!.prompt).toContain("Keep fixing this project");
+      expect(t.notes.at(-1)).toMatchObject({ toProvider: "deepseek-duo", outcome: "continued" });
+    });
+    it("doesn't duplicate a task when failure hooks overlap", async () => {
+      const t = await setup();
+      await Promise.all([t.end("API Error: 503"), t.end("API Error: 503")]);
+      expect(t.created).toHaveLength(1);
+    });
+    it.each([{ autoSwitch: false }, { autoContinue: false }, { providerFallbacks: [] }])("respects disabled routing %j", async (prefs) => {
+      const t = await setup(prefs);
+      await t.end("API Error: 503");
+      expect(t.created).toHaveLength(0);
+    });
+    it("ignores cancellation and project errors", async () => {
+      const t = await setup();
+      await t.end("API Error: 503", "canceled");
+      await t.end("npm test failed");
+      expect(t.created).toHaveLength(0);
+    });
+    it("does not route duo back to AgentRouter", async () => {
+      const t = await setup();
+      await t.service.onTurnEnded({ agent: { id: AGENT, provider: "deepseek-duo" }, turnId: "duo-fail", outcome: { kind: "failed", error: { message: "API Error: 503" } }, timeline: [] } as never, t.context);
+      expect(t.created).toHaveLength(0);
+    });
+  });
 
   it("carries the work on with the other provider, at the same permission level", async () => {
     const { store, created, notes, limitTurn } = await setUpFork("bypassPermissions");

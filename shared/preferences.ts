@@ -36,6 +36,26 @@ export const preferences = defineSettings({
      * other provider (Claude ↔ ChatGPT) or, for Claude, on OpenCode. ChatGPT gets a mode no looser than the original's; OpenCode runs the host's policy.
      */
     forkOtherProvider: z.boolean().default(false),
+    /** Explicit paid fallback for exhausted Codex subscriptions; empty disables it. */
+    codexFallbackProvider: z.string().trim().default(""),
+    codexFallbackModel: z.string().trim().default(""),
+    /** Explicit continuations after an external API provider fails. Credentials stay in Paseo. */
+    providerFallbacks: z.array(z.object({
+      from: z.string().trim().min(1),
+      provider: z.string().trim().min(1),
+      model: z.string().trim().min(1),
+    })).max(16).superRefine((routes, context) => {
+      const next = new Map(routes.map((route) => [route.from, route.provider]));
+      if (next.size !== routes.length) context.addIssue({ code: "custom", message: "Only one fallback per source provider is allowed." });
+      for (const route of routes) {
+        const seen = new Set<string>();
+        let current: string | undefined = route.from;
+        while (current && next.has(current)) {
+          if (seen.has(current)) { context.addIssue({ code: "custom", message: "Fallback routes must not contain cycles." }); return; }
+          seen.add(current); current = next.get(current);
+        }
+      }
+    }).default([]),
     /** Where a stopped Claude chat continues when the fork option is on. */
     claudeForkDestination: z.enum(["codex", "opencode"]).default("codex"),
     /** OpenCode model for that fork, from this host's catalog. Empty uses the host's default. */
